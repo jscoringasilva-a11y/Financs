@@ -185,22 +185,12 @@ def seed_categorias():
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
 
 def get_resumo_mes(ano, mes):
-    inicio = date(ano, mes, 1)
-    ultimo_dia = calendar.monthrange(ano, mes)[1]
-    fim = date(ano, mes, ultimo_dia)
-
-    lancamentos = Lancamento.query.filter(
-        Lancamento.data >= inicio,
-        Lancamento.data <= fim
-    ).all()
-    # Transferências entre contas não são receita nem despesa de verdade
-    lancamentos = [l for l in lancamentos if not _eh_transferencia(l)]
-
-    receitas = sum(l.valor for l in lancamentos if l.tipo == 'receita')
-    despesas = sum(l.valor for l in lancamentos if l.tipo == 'despesa')
-    saldo = receitas - despesas
-
-    return {'receitas': receitas, 'despesas': despesas, 'saldo': saldo, 'lancamentos': lancamentos}
+    r = _resultado_mes(ano, mes)
+    # Itens que contam de verdade (sem transferências, aportes, saldo inicial e ajustes; parcela de cada mês)
+    lancamentos = [SimpleNamespace(tipo=i['tipo'], valor=i['valor'], categoria=i['l'].categoria)
+                   for i in r['itens']]
+    return {'receitas': r['receitas'], 'despesas': r['despesas'],
+            'saldo': r['receitas'] - r['despesas'], 'lancamentos': lancamentos}
 
 # ─── ROUTES ───────────────────────────────────────────────────────────────────
 
@@ -413,21 +403,16 @@ def relatorios():
     # Por categoria (ano todo)
     inicio_ano = date(ano, 1, 1)
     fim_ano = date(ano, 12, 31)
-    lancamentos_ano = Lancamento.query.filter(
-        Lancamento.data >= inicio_ano,
-        Lancamento.data <= fim_ano
-    ).all()
-    # Sem transferências entre contas
-    lancamentos_ano = [l for l in lancamentos_ano if not _eh_transferencia(l)]
+    itens_ano, _fora = _itens_resultado(inicio_ano, fim_ano)
 
     cat_desp = defaultdict(float)
     cat_rec = defaultdict(float)
-    for l in lancamentos_ano:
-        nome = l.categoria.nome if l.categoria else 'Sem categoria'
-        if l.tipo == 'despesa':
-            cat_desp[nome] += l.valor
+    for i in itens_ano:
+        nome = i['l'].categoria.nome if i['l'].categoria else 'Sem categoria'
+        if i['tipo'] == 'despesa':
+            cat_desp[nome] += i['valor']
         else:
-            cat_rec[nome] += l.valor
+            cat_rec[nome] += i['valor']
 
     # extract('year', ...) funciona tanto no SQLite quanto no PostgreSQL
     anos_disponiveis = db.session.query(
@@ -787,6 +772,120 @@ def _eh_transferencia(l):
     # Transferências entre contas não são receita nem despesa de verdade
     return (l.descricao or '').startswith(('Transferência →', 'Transferência ←'))
 
+# ─── RESULTADO REAL (o que é receita e despesa de verdade) ────────────────────
+# Fica fora do resultado: transferência entre contas, aporte em previdência/investimento,
+# saldo inicial e ajuste de conciliação. Compra parcelada conta só a parcela de cada mês.
+
+NATUREZAS = {
+    'normal': 'receita/despesa normal',
+    'transferencia': 'transferência entre contas',
+    'aporte': 'aporte ou resgate de investimento/previdência',
+    'saldo_inicial': 'saldo inicial',
+    'ajuste': 'ajuste de conciliação (a confirmar)',
+}
+
+class LancamentoNatureza(db.Model):
+    """Exceção manual: força a classificação de um lançamento (com justificativa). Não altera o lançamento."""
+    id = db.Column(db.Integer, primary_key=True)
+    lancamento_id = db.Column(db.Integer, db.ForeignKey('lancamento.id'), nullable=False, unique=True)
+    natureza = db.Column(db.String(20), nullable=False)
+    justificativa = db.Column(db.String(300))
+    criado_em = db.Column(db.DateTime, default=datetime.utcnow)
+
+class FechamentoHistorico(db.Model):
+    """Guarda os valores antigos de um fechamento quando receitas/despesas são recalculadas."""
+    id = db.Column(db.Integer, primary_key=True)
+    ano = db.Column(db.Integer, nullable=False)
+    mes = db.Column(db.Integer, nullable=False)
+    receitas_antes = db.Column(db.Float)
+    despesas_antes = db.Column(db.Float)
+    receitas_depois = db.Column(db.Float)
+    despesas_depois = db.Column(db.Float)
+    motivo = db.Column(db.String(300))
+    alterado_em = db.Column(db.DateTime, default=datetime.utcnow)
+
+def _pontas_de_transferencia(lancs):
+    """Ids dos lançamentos que são pontas de transferência entre contas.
+    Vale o formato antigo ('Transferência →/←') e também qualquer par com 'Transferência' na descrição:
+    mesma data, mesmo valor, contas diferentes, uma saída e uma entrada. Entrada sem par
+    (ex.: 'Transferência recebida - fulano') continua sendo receita."""
+    ids = set()
+    grupos = defaultdict(lambda: {'despesa': [], 'receita': []})
+    for l in lancs:
+        if _eh_transferencia(l):
+            ids.add(l.id)
+        if l.conta_id is not None and _norm(l.descricao).startswith('transferencia'):
+            grupos[(l.data, round(l.valor, 2))][l.tipo].append(l)
+    for g in grupos.values():
+        entradas = list(g['receita'])
+        for saida in g['despesa']:
+            par = next((e for e in entradas if e.conta_id != saida.conta_id), None)
+            if par is not None:
+                entradas.remove(par)
+                ids.update((saida.id, par.id))
+    return ids
+
+def _natureza_auto(l, ids_transf):
+    if l.id in ids_transf:
+        return 'transferencia'
+    d = _norm(l.descricao)
+    if d.startswith(('saldo inicial', 'investimento inicial')):
+        return 'saldo_inicial'
+    if d == 'ajuste' or d.startswith(('ajuste de conciliacao', 'ajuste de saldo', 'atualizacao de saldo')):
+        return 'ajuste'
+    if l.conta is not None and 'previdencia' in _norm(l.conta.nome):
+        return 'aporte'
+    return 'normal'
+
+def _meses_entre(inicio, fim):
+    a, m = inicio.year, inicio.month
+    while (a, m) <= (fim.year, fim.month):
+        yield a, m
+        a, m = (a + 1, 1) if m == 12 else (a, m + 1)
+
+def _itens_resultado(inicio, fim):
+    """(itens que contam no resultado, itens que ficaram de fora com a natureza de cada um).
+    Item que conta: {'l': lançamento, 'tipo', 'valor', 'parcela': (k, n) ou None, 'periodo': (ano, mês)}."""
+    lancs = Lancamento.query.filter(Lancamento.data >= inicio, Lancamento.data <= fim).all()
+    ids_transf = _pontas_de_transferencia(lancs)
+    forcada = {n.lancamento_id: n.natureza for n in LancamentoNatureza.query.all()}
+    parceladas = {p.lancamento_id: p.parcelas for p in Parcelamento.query.all() if (p.parcelas or 0) > 1}
+    contam, fora = [], []
+    for l in lancs:
+        nat = forcada.get(l.id) or _natureza_auto(l, ids_transf)
+        if nat != 'normal':
+            fora.append((l, nat))
+        elif l.tipo == 'despesa' and l.id in parceladas:
+            continue   # entra abaixo, parcela por parcela
+        else:
+            contam.append({'l': l, 'tipo': l.tipo, 'valor': l.valor, 'parcela': None,
+                           'periodo': (l.data.year, l.data.month)})
+    if parceladas:
+        inicios = {i.lancamento_id: (i.ano, i.mes) for i in ParcelamentoInicio.query.all()}
+        compras = Lancamento.query.filter(Lancamento.id.in_(list(parceladas)), Lancamento.data <= fim).all()
+        for l in compras:
+            if l.tipo != 'despesa' or (forcada.get(l.id) or 'normal') != 'normal':
+                continue
+            n = parceladas[l.id]
+            a0, m0 = inicios.get(l.id) or (l.data.year, l.data.month)
+            base = round(l.valor / n, 2)
+            for a, m in _meses_entre(inicio, fim):
+                k = (a - a0) * 12 + m - m0
+                if 0 <= k < n:
+                    valor = base if k < n - 1 else round(l.valor - base * (n - 1), 2)
+                    contam.append({'l': l, 'tipo': 'despesa', 'valor': valor, 'parcela': (k + 1, n), 'periodo': (a, m)})
+    return contam, fora
+
+def _resultado_periodo(inicio, fim):
+    contam, fora = _itens_resultado(inicio, fim)
+    receitas = round(sum(i['valor'] for i in contam if i['tipo'] == 'receita'), 2)
+    despesas = round(sum(i['valor'] for i in contam if i['tipo'] == 'despesa'), 2)
+    return {'receitas': receitas, 'despesas': despesas, 'resultado': round(receitas - despesas, 2),
+            'itens': contam, 'fora': fora}
+
+def _resultado_mes(ano, mes):
+    return _resultado_periodo(date(ano, mes, 1), date(ano, mes, calendar.monthrange(ano, mes)[1]))
+
 def _pagar_fatura(cartao, origem_id, fim_mes):
     """Paga o que JÁ VENCEU do cartão (compras à vista + parcelas até o mês fechado) com dinheiro
     da conta escolhida. O pagamento tem a data de HOJE (quando o dinheiro realmente sai): se for
@@ -814,9 +913,8 @@ def _calcular_fechamento(ano, mes):
     inicio = date(ano, mes, 1)
     fim = date(ano, mes, calendar.monthrange(ano, mes)[1])
 
-    do_mes = Lancamento.query.filter(Lancamento.data >= inicio, Lancamento.data <= fim).all()
-    receitas = sum(l.valor for l in do_mes if l.tipo == 'receita' and not _eh_transferencia(l))
-    despesas = sum(l.valor for l in do_mes if l.tipo == 'despesa' and not _eh_transferencia(l))
+    r = _resultado_periodo(inicio, fim)
+    receitas, despesas = r['receitas'], r['despesas']
 
     # Saldo das contas até o último dia do mês (mesma lógica da tela Contas)
     ate_fim = Lancamento.query.filter(Lancamento.conta_id.isnot(None), Lancamento.data <= fim).all()
@@ -1170,6 +1268,45 @@ MCP_TOOLS = [
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False},
     },
+    {
+        'name': 'conciliar_mes',
+        'description': 'SOMENTE LEITURA. Mostra a prévia de um mês: receitas, despesas e resultado REGISTRADOS no fechamento ao lado dos valores RECALCULADOS (sem transferências entre contas, aportes, saldo inicial e ajustes; compras parceladas pela parcela do mês), o que ficou de fora e por quê, e a conciliação com a variação do patrimônio. Não altera nada.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'mes': {'type': 'string', 'description': 'Mês no formato AAAA-MM. Ex.: 2026-10'},
+            },
+            'required': ['mes'],
+        },
+        'annotations': {'readOnlyHint': True},
+    },
+    {
+        'name': 'reprocessar_resultado',
+        'description': 'Recalcula receitas e despesas de fechamentos JÁ GRAVADOS com as regras atuais. Mexe só em receitas e despesas (ativos, passivos e patrimônio daquele mês ficam como estão) e guarda os valores antigos no histórico. Sem confirmar=true só mostra a prévia. Só use confirmar=true depois de o usuário ver a prévia e dizer sim.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'meses': {'type': 'string', 'description': 'Um ou mais meses AAAA-MM separados por vírgula. Ex.: 2026-10,2026-11'},
+                'confirmar': {'type': 'boolean', 'description': 'true para gravar. Omita para ver a prévia.'},
+            },
+            'required': ['meses'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    },
+    {
+        'name': 'classificar_lancamento',
+        'description': 'Marca a natureza de UM lançamento quando a regra automática errou, sem alterar o lançamento. Naturezas: normal (conta como receita/despesa), transferencia, aporte, saldo_inicial, ajuste. Exige justificativa. Use buscar_lancamentos para achar o número (#id).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'id': {'type': 'integer', 'description': 'Número do lançamento (o #id).'},
+                'natureza': {'type': 'string', 'enum': ['normal', 'transferencia', 'aporte', 'saldo_inicial', 'ajuste']},
+                'justificativa': {'type': 'string', 'description': 'Por que essa classificação. Ex.: rendimento confirmado no extrato.'},
+            },
+            'required': ['id', 'natureza', 'justificativa'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    },
 ]
 
 def _mcp_listar_base(args):
@@ -1296,16 +1433,14 @@ def _mcp_resumo_mes(args):
     except (ValueError, TypeError):
         return 'Ano ou mês inválido.', True
     fim = date(ano, mes, calendar.monthrange(ano, mes)[1])
-    lancs = Lancamento.query.filter(Lancamento.data >= inicio, Lancamento.data <= fim).all()
-    reais = [l for l in lancs if not _eh_transferencia(l)]
-    receitas = sum(l.valor for l in reais if l.tipo == 'receita')
-    despesas = sum(l.valor for l in reais if l.tipo == 'despesa')
+    r = _resultado_mes(ano, mes)
+    receitas, despesas = r['receitas'], r['despesas']
     por_cat = defaultdict(float)
-    for l in reais:
-        if l.tipo == 'despesa':
-            por_cat[l.categoria.nome if l.categoria else 'Sem categoria'] += l.valor
+    for i in r['itens']:
+        if i['tipo'] == 'despesa':
+            por_cat[i['l'].categoria.nome if i['l'].categoria else 'Sem categoria'] += i['valor']
     linhas = [
-        f'Resumo de {mes:02d}/{ano} (sem transferências entre contas):',
+        f'Resumo de {mes:02d}/{ano} (sem transferências, aportes, saldo inicial e ajustes; compras parceladas pela parcela do mês):',
         f'Receitas: R$ {brl_num(receitas)}',
         f'Despesas: R$ {brl_num(despesas)}',
         f'Resultado: R$ {brl_num(receitas - despesas)}',
@@ -1415,13 +1550,12 @@ def _mcp_resumo_ano(args):
         inicio, fim = date(ano, 1, 1), date(ano, 12, 31)
     except (ValueError, TypeError):
         return 'Ano inválido.', True
-    lancs = Lancamento.query.filter(Lancamento.data >= inicio, Lancamento.data <= fim).all()
-    reais = [l for l in lancs if not _eh_transferencia(l)]
-    linhas = [f'Resumo de {ano} (sem transferências entre contas):']
+    itens, _fora = _itens_resultado(inicio, fim)
+    linhas = [f'Resumo de {ano} (sem transferências, aportes, saldo inicial e ajustes; parceladas pela parcela do mês):']
     tot_r = tot_d = 0
     for m in range(1, 13):
-        r = sum(l.valor for l in reais if l.data.month == m and l.tipo == 'receita')
-        d = sum(l.valor for l in reais if l.data.month == m and l.tipo == 'despesa')
+        r = round(sum(i['valor'] for i in itens if i['periodo'][1] == m and i['tipo'] == 'receita'), 2)
+        d = round(sum(i['valor'] for i in itens if i['periodo'][1] == m and i['tipo'] == 'despesa'), 2)
         tot_r += r
         tot_d += d
         if r or d:
@@ -1429,9 +1563,9 @@ def _mcp_resumo_ano(args):
     linhas.append(f'TOTAL: receitas {_rs(tot_r)} | despesas {_rs(tot_d)} | resultado {_rs(tot_r - tot_d)}')
     for tipo, titulo in (('despesa', 'Despesas por categoria'), ('receita', 'Receitas por categoria')):
         por_cat = defaultdict(float)
-        for l in reais:
-            if l.tipo == tipo:
-                por_cat[l.categoria.nome if l.categoria else 'Sem categoria'] += l.valor
+        for i in itens:
+            if i['tipo'] == tipo:
+                por_cat[i['l'].categoria.nome if i['l'].categoria else 'Sem categoria'] += i['valor']
         if por_cat:
             linhas.append(f'{titulo}:')
             for nome, v in sorted(por_cat.items(), key=lambda x: x[1], reverse=True):
@@ -1680,6 +1814,131 @@ def _mcp_atualizar_patrimonio(args):
     return (f'{p.nome} ({p.tipo}, {p.grupo}): de R$ {brl_num(antigo)} para R$ {brl_num(novo)} '
             f'(variação {_rs_sinal(novo - antigo)}). Use consultar_patrimonio para conferir.'), False
 
+def _lista_meses_arg(txt):
+    meses = []
+    for parte in str(txt or '').replace(';', ',').split(','):
+        parte = parte.strip()
+        if not parte:
+            continue
+        alvo = _parse_mes(parte)
+        if not alvo:
+            return None
+        if alvo not in meses:
+            meses.append(alvo)
+    return meses or None
+
+def _texto_conciliacao(ano, mes):
+    """(linhas, dados) da prévia de um mês: registrado x recalculado."""
+    r = _resultado_mes(ano, mes)
+    f = Fechamento.query.filter_by(ano=ano, mes=mes).first()
+    linhas = [f'=== {mes:02d}/{ano} ===']
+    if f is not None and f.receitas is not None:
+        linhas.append(f"Registrado no fechamento: receitas {_rs(f.receitas)} | despesas {_rs(f.despesas)} | resultado {_rs(f.receitas - f.despesas)}")
+    elif f is not None:
+        linhas.append('Fechamento informado manualmente (sem receitas/despesas): não será alterado.')
+    else:
+        linhas.append('Mês sem fechamento gravado.')
+    linhas.append(f"Recalculado agora:       receitas {_rs(r['receitas'])} | despesas {_rs(r['despesas'])} | resultado {_rs(r['resultado'])}")
+    por_nat = defaultdict(lambda: [0.0, 0.0, 0])
+    for l, nat in r['fora']:
+        por_nat[nat][0 if l.tipo == 'receita' else 1] += l.valor
+        por_nat[nat][2] += 1
+    if por_nat:
+        linhas.append('Ficou fora do resultado:')
+        for nat, (rec, desp, qtd) in sorted(por_nat.items()):
+            partes = []
+            if rec:
+                partes.append(f'entradas {_rs(rec)}')
+            if desp:
+                partes.append(f'saídas {_rs(desp)}')
+            linhas.append(f"- {NATUREZAS.get(nat, nat)}: {' | '.join(partes)} ({qtd} lançamento(s))")
+    parc = [i for i in r['itens'] if i['parcela']]
+    if parc:
+        total_parc = round(sum(i['valor'] for i in parc), 2)
+        linhas.append(f'Parcelas de compras parceladas contadas neste mês: {len(parc)} parcela(s), {_rs(total_parc)}.')
+        for i in sorted(parc, key=lambda i: -i['valor'])[:8]:
+            linhas.append(f"  · #{i['l'].id} {i['l'].descricao}: parcela {i['parcela'][0]}/{i['parcela'][1]} = {_rs(i['valor'])}")
+    if f is not None:
+        ant_a, ant_m = (ano - 1, 12) if mes == 1 else (ano, mes - 1)
+        ant = Fechamento.query.filter_by(ano=ant_a, mes=ant_m).first()
+        if ant is not None:
+            var = f.patrimonio_liquido - ant.patrimonio_liquido
+            linhas.append(f"Variação do patrimônio (registrada): {_rs_sinal(var)} | resultado recalculado {_rs(r['resultado'])} | outros efeitos {_rs_sinal(var - r['resultado'])}")
+    return linhas, r, f
+
+def _mcp_conciliar_mes(args):
+    alvo = _parse_mes(str(args.get('mes') or ''))
+    if not alvo:
+        return 'Informe o mês no formato AAAA-MM (ex.: 2026-10).', True
+    linhas, _r, _f = _texto_conciliacao(*alvo)
+    linhas.append('Nada foi alterado.')
+    return '\n'.join(linhas), False
+
+def _mcp_reprocessar(args):
+    meses = _lista_meses_arg(args.get('meses'))
+    if not meses:
+        return 'Informe os meses no formato AAAA-MM, separados por vírgula (ex.: 2026-10,2026-11).', True
+    confirmou = str(args.get('confirmar')).strip().lower() in ('true', '1', 'sim')
+    saida, a_gravar = [], []
+    for ano, mes in meses:
+        linhas, r, f = _texto_conciliacao(ano, mes)
+        saida += linhas
+        if f is None:
+            saida.append('-> sem fechamento gravado: nada a reprocessar.')
+        elif f.receitas is None:
+            saida.append('-> fechamento manual: não é reprocessado.')
+        elif round(f.receitas, 2) == r['receitas'] and round(f.despesas, 2) == r['despesas']:
+            saida.append('-> já está correto: nada a mudar.')
+        else:
+            a_gravar.append((f, r))
+    if not confirmou:
+        saida.append('Nada foi gravado. Se o usuário aprovar a prévia, chame reprocessar_resultado de novo com os mesmos meses e confirmar=true.')
+        saida.append('Só receitas e despesas mudam; ativos, passivos e patrimônio de cada mês ficam como estão. Os valores antigos vão para o histórico.')
+        return '\n'.join(saida), False
+    try:
+        for f, r in a_gravar:
+            db.session.add(FechamentoHistorico(
+                ano=f.ano, mes=f.mes, receitas_antes=f.receitas, despesas_antes=f.despesas,
+                receitas_depois=r['receitas'], despesas_depois=r['despesas'],
+                motivo='Recálculo: sem transferências, aportes, saldo inicial e ajustes; parcela de cada mês'))
+            f.receitas = r['receitas']
+            f.despesas = r['despesas']
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui gravar. Nada foi alterado.', True
+    saida.append(f'Gravado: {len(a_gravar)} fechamento(s) recalculado(s). Valores antigos guardados no histórico.')
+    return '\n'.join(saida), False
+
+def _mcp_classificar(args):
+    try:
+        lid = int(args.get('id'))
+    except (TypeError, ValueError):
+        return 'Informe o número do lançamento (#id).', True
+    nat = _norm(args.get('natureza'))
+    if nat not in NATUREZAS:
+        return 'Natureza inválida. Use: ' + ', '.join(NATUREZAS) + '.', True
+    just = str(args.get('justificativa') or '').strip()[:300]
+    if len(just) < 5:
+        return 'Informe a justificativa (por que essa classificação).', True
+    l = Lancamento.query.get(lid)
+    if l is None:
+        return f'Lançamento #{lid} não encontrado.', True
+    try:
+        reg = LancamentoNatureza.query.filter_by(lancamento_id=lid).first()
+        if reg is None:
+            reg = LancamentoNatureza(lancamento_id=lid)
+            db.session.add(reg)
+        reg.natureza = nat
+        reg.justificativa = just
+        reg.criado_em = datetime.utcnow()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui salvar. Nada foi alterado.', True
+    return (f"#{lid} ({l.descricao}, R$ {brl_num(l.valor)}) marcado como {NATUREZAS[nat]}. O lançamento não foi alterado; "
+            f"os fechamentos já gravados só mudam com reprocessar_resultado."), False
+
 MCP_FUNCOES = {
     'listar_categorias_e_contas': _mcp_listar_base,
     'lancar': _mcp_lancar,
@@ -1695,6 +1954,9 @@ MCP_FUNCOES = {
     'transferir': _mcp_transferir,
     'fechar_mes': _mcp_fechar_mes,
     'atualizar_patrimonio': _mcp_atualizar_patrimonio,
+    'conciliar_mes': _mcp_conciliar_mes,
+    'reprocessar_resultado': _mcp_reprocessar,
+    'classificar_lancamento': _mcp_classificar,
 }
 
 def _mcp_executar(msg):
@@ -1819,12 +2081,12 @@ def _gerar_backup_xlsx():
     ws0.append(['Não troque os nomes das abas nem os títulos das colunas.'])
     ws0.column_dimensions['A'].width = 110
 
-    # Resumo mensal (sem transferências entre contas)
+    # Resumo mensal (mesmas regras do app: sem transferências, aportes, saldo inicial e ajustes)
     resumo = defaultdict(lambda: [0.0, 0.0])
-    for l in lancs:
-        if _eh_transferencia(l):
-            continue
-        resumo[(l.data.year, l.data.month)][0 if l.tipo == 'receita' else 1] += l.valor
+    if lancs:
+        _itens, _ = _itens_resultado(min(l.data for l in lancs), max(l.data for l in lancs))
+        for i in _itens:
+            resumo[i['periodo']][0 if i['tipo'] == 'receita' else 1] += i['valor']
     folha('Resumo mensal', ['Mês', 'Receitas', 'Despesas', 'Resultado'],
           [[f'{a}-{m:02d}', round(r, 2), round(d, 2), round(r - d, 2)] for (a, m), (r, d) in sorted(resumo.items())],
           [12, 16, 16, 16], {2: '#,##0.00', 3: '#,##0.00', 4: '#,##0.00'})

@@ -962,7 +962,8 @@ def excluir_fechamento(id):
 # ─── CONECTOR COM O CLAUDE (MCP) ──────────────────────────────────────────────
 # Só funciona se existir a variável MCP_TOKEN no Railway (mínimo 24 caracteres).
 # O endereço do conector é  /mcp/<MCP_TOKEN>  — o token funciona como chave de acesso.
-# Não existe ferramenta de apagar nem de editar: o Claude só consulta e lança.
+# O Claude consulta, lança e pode apagar um lançamento (excluir_lancamento, sempre em 2 passos:
+# primeiro mostra o que vai sair, depois só apaga com confirmar=true). Não existe ferramenta de editar.
 
 MCP_VERSOES = ['2025-06-18', '2025-03-26', '2024-11-05']
 
@@ -1090,6 +1091,19 @@ MCP_TOOLS = [
         },
         'annotations': {'readOnlyHint': True},
     },
+    {
+        'name': 'excluir_lancamento',
+        'description': 'APAGA DEFINITIVAMENTE um lançamento, pelo número (#id) que aparece em buscar_lancamentos e ultimos_lancamentos. Não dá para desfazer. Funciona em 2 passos: chame primeiro SEM confirmar para ver exatamente o que será apagado, mostre isso ao usuário e só chame de novo com confirmar=true depois que ele disser que pode apagar. Se for uma transferência entre contas, apaga também a outra ponta. Nunca apague vários lançamentos sem o usuário ter confirmado cada um.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'id': {'type': 'integer', 'description': 'Número do lançamento (o #id mostrado na busca).'},
+                'confirmar': {'type': 'boolean', 'description': 'true só depois de o usuário confirmar. Sem isso, apenas mostra o que seria apagado.'},
+            },
+            'required': ['id'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+    },
 ]
 
 def _mcp_listar_base(args):
@@ -1202,7 +1216,7 @@ def _mcp_ultimos(args):
     for l in itens:
         sinal = '+' if l.tipo == 'receita' else '-'
         linhas.append(
-            f"{l.data.strftime('%d/%m/%Y')} | {sinal}R$ {brl_num(l.valor)} | {l.descricao} | "
+            f"#{l.id} | {l.data.strftime('%d/%m/%Y')} | {sinal}R$ {brl_num(l.valor)} | {l.descricao} | "
             f"{l.categoria.nome if l.categoria else 'sem categoria'} | {l.conta.nome if l.conta else 'sem conta'}"
         )
     return '\n'.join(linhas), False
@@ -1403,9 +1417,84 @@ def _mcp_buscar(args):
     for l in itens:
         sinal = '+' if l.tipo == 'receita' else '-'
         linhas.append(
-            f"{_data_br(l.data)} | {sinal}R$ {brl_num(l.valor)} | {l.descricao} | "
+            f"#{l.id} | {_data_br(l.data)} | {sinal}R$ {brl_num(l.valor)} | {l.descricao} | "
             f"{l.categoria.nome if l.categoria else 'sem categoria'} | {l.conta.nome if l.conta else 'sem conta'}"
         )
+    return '\n'.join(linhas), False
+
+def _linha_lancamento(l):
+    sinal = '+' if l.tipo == 'receita' else '-'
+    return (f"#{l.id} | {_data_br(l.data)} | {sinal}R$ {brl_num(l.valor)} | {l.descricao} | "
+            f"{l.categoria.nome if l.categoria else 'sem categoria'} | {l.conta.nome if l.conta else 'sem conta'}")
+
+def _par_transferencia(l):
+    """Se o lançamento é uma ponta de transferência entre contas, devolve a outra ponta (ou None).
+    A transferência cria 2 lançamentos: 'Transferência → Destino' (despesa na origem) e
+    'Transferência ← Origem' (receita no destino), com a mesma data e o mesmo valor."""
+    desc = l.descricao or ''
+    if l.conta is None or not (desc.startswith('Transferência →') or desc.startswith('Transferência ←')):
+        return None
+    saida = desc.startswith('Transferência →')
+    nome_outra = desc[len('Transferência →'):].strip()
+    desc_par = f"Transferência {'←' if saida else '→'} {l.conta.nome}"
+    candidatos = [c for c in Lancamento.query.filter(
+        Lancamento.id != l.id,
+        Lancamento.data == l.data,
+        Lancamento.valor == l.valor,
+        Lancamento.tipo == ('receita' if saida else 'despesa'),
+        Lancamento.descricao == desc_par,
+    ).all() if c.conta is not None and c.conta.nome == nome_outra]
+    if not candidatos:
+        return None
+    # Se houver mais de uma igual no mesmo dia, pega a criada mais perto desta
+    candidatos.sort(key=lambda c: abs((c.criado_em - l.criado_em).total_seconds()) if c.criado_em and l.criado_em else 0)
+    return candidatos[0]
+
+def _mcp_excluir(args):
+    try:
+        id_ = int(args.get('id'))
+    except (ValueError, TypeError):
+        return 'Informe o número (#id) do lançamento. Use buscar_lancamentos para ver os números.', True
+    l = Lancamento.query.get(id_)
+    if l is None:
+        return f'Lançamento #{id_} não encontrado (talvez já tenha sido apagado).', True
+
+    par = _par_transferencia(l)
+    alvos = [l] + ([par] if par else [])
+
+    avisos = []
+    if par:
+        avisos.append('É uma transferência entre contas: as duas pontas serão apagadas juntas.')
+    elif (l.descricao or '').startswith('Transferência'):
+        avisos.append('Parece uma transferência, mas não achei a outra ponta; só este lançamento será apagado.')
+    if Parcelamento.query.filter_by(lancamento_id=l.id).first():
+        avisos.append('É uma compra parcelada: o total e todas as parcelas a vencer saem juntos.')
+    meses = {(x.data.year, x.data.month) for x in alvos}
+    fechados = [f'{m:02d}/{a}' for (a, m) in sorted(meses) if Fechamento.query.filter_by(ano=a, mes=m).first()]
+    if fechados:
+        avisos.append('O mês ' + ', '.join(fechados) + ' já está fechado: o fechamento guarda uma foto dos números '
+                      'e NÃO será atualizado automaticamente.')
+
+    confirmou = str(args.get('confirmar')).strip().lower() in ('true', '1', 'sim')
+    if not confirmou:
+        linhas = ['Nada foi apagado ainda. Este(s) lançamento(s) seria(m) apagado(s):']
+        linhas += [_linha_lancamento(x) for x in alvos]
+        linhas += avisos
+        linhas.append('Se o usuário confirmar, chame excluir_lancamento de novo com o mesmo id e confirmar=true.')
+        return '\n'.join(linhas), False
+
+    resumo = [_linha_lancamento(x) for x in alvos]
+    try:
+        for x in alvos:
+            Parcelamento.query.filter_by(lancamento_id=x.id).delete()
+            ParcelamentoInicio.query.filter_by(lancamento_id=x.id).delete()
+            db.session.delete(x)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui apagar o lançamento. Nada foi alterado.', True
+    linhas = ['Apagado definitivamente:'] + resumo + avisos
+    linhas.append('Use consultar_contas para conferir os saldos.')
     return '\n'.join(linhas), False
 
 MCP_FUNCOES = {
@@ -1419,6 +1508,7 @@ MCP_FUNCOES = {
     'consultar_fechamentos': _mcp_fechamentos,
     'resumo_ano': _mcp_resumo_ano,
     'buscar_lancamentos': _mcp_buscar,
+    'excluir_lancamento': _mcp_excluir,
 }
 
 def _mcp_executar(msg):

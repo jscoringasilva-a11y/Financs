@@ -1157,6 +1157,19 @@ MCP_TOOLS = [
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': True},
     },
+    {
+        'name': 'atualizar_patrimonio',
+        'description': 'Atualiza o valor de um item manual do Patrimônio, como o saldo devedor do FINANCIAMENTO CAIXA ou o valor de um imóvel. Saldos de contas e cartões são automáticos e não mudam por aqui. Confirme com o usuário o item e o novo valor antes de chamar.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'nome': {'type': 'string', 'description': 'Nome do item do Patrimônio. Ex.: FINANCIAMENTO CAIXA'},
+                'valor': {'type': 'number', 'description': 'Novo valor em reais, positivo (use 0 para quitado). Ex.: 124000.50'},
+            },
+            'required': ['nome', 'valor'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    },
 ]
 
 def _mcp_listar_base(args):
@@ -1640,6 +1653,33 @@ def _mcp_fechar_mes(args):
         return 'Não consegui gravar o fechamento. Nada foi alterado.', True
     return '\n'.join(['Mês fechado:', resumo] + avisos), False
 
+def _mcp_atualizar_patrimonio(args):
+    if not args.get('nome'):
+        return 'Informe o nome do item do Patrimônio.', True
+    itens = Patrimonio.query.order_by(Patrimonio.nome).all()
+    p = _achar_por_nome(itens, args['nome'])
+    if p is None:
+        nomes = ', '.join(i.nome for i in itens) or '(nenhum)'
+        return f'Item não encontrado. Itens que podem ser atualizados: {nomes}.', True
+    if _norm(p.nome) in {_norm(c.nome) for c in Conta.query.all()}:
+        return f'{p.nome} usa o saldo da conta automaticamente e não pode ser alterado por aqui.', True
+    try:
+        novo = round(_parse_valor(args.get('valor')), 2)
+    except (ValueError, TypeError):
+        return 'Valor inválido.', True
+    if novo < 0 or novo > 100000000000:
+        return 'O valor precisa ser zero ou maior (sempre positivo).', True
+    antigo = p.valor
+    try:
+        p.valor = novo
+        p.atualizado_em = datetime.utcnow()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui atualizar o item. Nada foi alterado.', True
+    return (f'{p.nome} ({p.tipo}, {p.grupo}): de R$ {brl_num(antigo)} para R$ {brl_num(novo)} '
+            f'(variação {_rs_sinal(novo - antigo)}). Use consultar_patrimonio para conferir.'), False
+
 MCP_FUNCOES = {
     'listar_categorias_e_contas': _mcp_listar_base,
     'lancar': _mcp_lancar,
@@ -1654,6 +1694,7 @@ MCP_FUNCOES = {
     'excluir_lancamento': _mcp_excluir,
     'transferir': _mcp_transferir,
     'fechar_mes': _mcp_fechar_mes,
+    'atualizar_patrimonio': _mcp_atualizar_patrimonio,
 }
 
 def _mcp_executar(msg):

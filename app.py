@@ -804,6 +804,19 @@ class FechamentoHistorico(db.Model):
     motivo = db.Column(db.String(300))
     alterado_em = db.Column(db.DateTime, default=datetime.utcnow)
 
+class FechamentoAjusteHistorico(db.Model):
+    """Guarda o valor antigo de um item do patrimônio corrigido dentro de um fechamento já gravado."""
+    id = db.Column(db.Integer, primary_key=True)
+    ano = db.Column(db.Integer, nullable=False)
+    mes = db.Column(db.Integer, nullable=False)
+    item = db.Column(db.String(200), nullable=False)
+    valor_antes = db.Column(db.Float)
+    valor_depois = db.Column(db.Float)
+    pl_antes = db.Column(db.Float)
+    pl_depois = db.Column(db.Float)
+    motivo = db.Column(db.String(300))
+    alterado_em = db.Column(db.DateTime, default=datetime.utcnow)
+
 def _pontas_de_transferencia(lancs):
     """Ids dos lançamentos que são pontas de transferência entre contas.
     Vale o formato antigo ('Transferência →/←') e também qualquer par com 'Transferência' na descrição:
@@ -1304,6 +1317,22 @@ MCP_TOOLS = [
                 'justificativa': {'type': 'string', 'description': 'Por que essa classificação. Ex.: rendimento confirmado no extrato.'},
             },
             'required': ['id', 'natureza', 'justificativa'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    },
+    {
+        'name': 'corrigir_item_fechamento',
+        'description': 'Corrige o valor de UM item do patrimônio dentro de um fechamento JÁ GRAVADO (ex.: o saldo do FINANCIAMENTO CAIXA em 31/10, quando o fechamento pegou o saldo de outra data). Ajusta os totais de ativos, passivos e patrimônio daquele mês e guarda o valor antigo no histórico. Não mexe em receitas, despesas nem em outros meses. Sem confirmar=true só mostra a prévia. Só use confirmar=true depois de o usuário ver a prévia e dizer sim.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'mes': {'type': 'string', 'description': 'Mês do fechamento, AAAA-MM. Ex.: 2026-10'},
+                'item': {'type': 'string', 'description': 'Nome do item do patrimônio. Ex.: FINANCIAMENTO CAIXA'},
+                'valor': {'type': 'number', 'description': 'Valor correto do item na data do fechamento, positivo. Ex.: 126321.16'},
+                'motivo': {'type': 'string', 'description': 'Por que está corrigindo. Ex.: saldo devedor em 31/10 informado pelo usuário.'},
+                'confirmar': {'type': 'boolean', 'description': 'true para gravar. Omita para ver a prévia.'},
+            },
+            'required': ['mes', 'item', 'valor'],
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False},
     },
@@ -1827,6 +1856,53 @@ def _lista_meses_arg(txt):
             meses.append(alvo)
     return meses or None
 
+def _itens_do_fechamento(f):
+    try:
+        return json.loads(f.detalhes or '[]')
+    except (ValueError, TypeError):
+        return []
+
+def _linhas_conciliacao_patrimonio(f, ant, r, ano, mes):
+    """Explica a variação do patrimônio entre dois fechamentos, linha por linha."""
+    var = round(f.patrimonio_liquido - ant.patrimonio_liquido, 2)
+    inicio, fim = date(ano, mes, 1), date(ano, mes, calendar.monthrange(ano, mes)[1])
+    # 1) lançamentos que mexem no patrimônio mas não são resultado (aporte, saldo inicial, ajuste)
+    fora = round(sum((l.valor if l.tipo == 'receita' else -l.valor) for l, nat in r['fora']
+                     if nat in ('aporte', 'saldo_inicial', 'ajuste')), 2)
+    # 2) compras parceladas: a dívida sobe pelo total na compra; o resultado só pesa a parcela do mês
+    ids_parc = {p.lancamento_id for p in Parcelamento.query.all() if (p.parcelas or 0) > 1}
+    comprado = round(sum(l.valor for l in Lancamento.query.filter(
+        Lancamento.data >= inicio, Lancamento.data <= fim, Lancamento.tipo == 'despesa').all()
+        if l.id in ids_parc), 2)
+    parcelas_mes = round(sum(i['valor'] for i in r['itens'] if i['parcela']), 2)
+    efeito_parc = round(parcelas_mes - comprado, 2)
+    # 3) itens manuais do patrimônio (financiamento, imóvel...) que mudaram entre os dois fechamentos
+    nomes_contas = {_norm(c.nome) for c in Conta.query.all()}
+    antes = {_norm(i['nome']): i for i in _itens_do_fechamento(ant)}
+    manual, partes_manual = 0.0, []
+    for i in _itens_do_fechamento(f):
+        k = _norm(i['nome'])
+        if k in nomes_contas:
+            continue
+        a = antes.get(k)
+        d = round(i['valor'] - (a['valor'] if a else 0), 2)
+        if d:
+            efeito = d if i['tipo'] == 'ativo' else -d
+            manual += efeito
+            partes_manual.append(f"  · {i['nome']}: {_rs(a['valor'] if a else 0)} → {_rs(i['valor'])} ({_rs_sinal(efeito)} no patrimônio)")
+    manual = round(manual, 2)
+    resto = round(var - r['resultado'] - fora - efeito_parc - manual, 2)
+    linhas = [
+        f"Variação do patrimônio (registrada): {_rs_sinal(var)}, explicada assim:",
+        f"- Resultado do mês: {_rs_sinal(r['resultado'])}",
+        f"- Aportes, saldo inicial e ajustes (fora do resultado): {_rs_sinal(fora)}",
+        f"- Compras parceladas (parcelas do mês {_rs(parcelas_mes)} menos dívida lançada na compra {_rs(comprado)}): {_rs_sinal(efeito_parc)}",
+        f"- Itens manuais do patrimônio (financiamento etc.): {_rs_sinal(manual)}",
+    ] + partes_manual + [
+        f"- Diferença ainda não explicada: {_rs_sinal(resto)}",
+    ]
+    return linhas
+
 def _texto_conciliacao(ano, mes):
     """(linhas, dados) da prévia de um mês: registrado x recalculado."""
     r = _resultado_mes(ano, mes)
@@ -1862,8 +1938,7 @@ def _texto_conciliacao(ano, mes):
         ant_a, ant_m = (ano - 1, 12) if mes == 1 else (ano, mes - 1)
         ant = Fechamento.query.filter_by(ano=ant_a, mes=ant_m).first()
         if ant is not None:
-            var = f.patrimonio_liquido - ant.patrimonio_liquido
-            linhas.append(f"Variação do patrimônio (registrada): {_rs_sinal(var)} | resultado recalculado {_rs(r['resultado'])} | outros efeitos {_rs_sinal(var - r['resultado'])}")
+            linhas += _linhas_conciliacao_patrimonio(f, ant, r, ano, mes)
     return linhas, r, f
 
 def _mcp_conciliar_mes(args):
@@ -1939,6 +2014,59 @@ def _mcp_classificar(args):
     return (f"#{lid} ({l.descricao}, R$ {brl_num(l.valor)}) marcado como {NATUREZAS[nat]}. O lançamento não foi alterado; "
             f"os fechamentos já gravados só mudam com reprocessar_resultado."), False
 
+def _mcp_corrigir_item_fechamento(args):
+    alvo = _parse_mes(str(args.get('mes') or ''))
+    if not alvo:
+        return 'Informe o mês no formato AAAA-MM (ex.: 2026-10).', True
+    ano, mes = alvo
+    f = Fechamento.query.filter_by(ano=ano, mes=mes).first()
+    if f is None:
+        return f'O mês {mes:02d}/{ano} não tem fechamento gravado.', True
+    itens = _itens_do_fechamento(f)
+    if not itens:
+        return 'Este fechamento não guardou o detalhe dos itens, então não dá para corrigir um item.', True
+    objs = [SimpleNamespace(nome=i['nome'], ref=i) for i in itens]
+    achado = _achar_por_nome(objs, args.get('item'))
+    if achado is None:
+        return 'Item não encontrado neste fechamento. Itens: ' + ', '.join(i['nome'] for i in itens) + '.', True
+    item = achado.ref
+    try:
+        novo = round(_parse_valor(args.get('valor')), 2)
+    except (ValueError, TypeError):
+        return 'Valor inválido.', True
+    if novo < 0 or novo > 100000000000:
+        return 'O valor precisa ser zero ou maior (sempre positivo).', True
+    antigo = round(item['valor'], 2)
+    delta = round(novo - antigo, 2)
+    efeito_pl = delta if item['tipo'] == 'ativo' else -delta
+    pl_antes = round(f.patrimonio_liquido, 2)
+    pl_depois = round(pl_antes + efeito_pl, 2)
+    resumo = (f"{item['nome']} ({item['tipo']}) em {mes:02d}/{ano}: {_rs(antigo)} → {_rs(novo)} | "
+              f"patrimônio líquido {_rs(pl_antes)} → {_rs(pl_depois)} ({_rs_sinal(efeito_pl)})")
+    if delta == 0:
+        return 'Já está com esse valor: nada a mudar. ' + resumo, False
+    confirmou = str(args.get('confirmar')).strip().lower() in ('true', '1', 'sim')
+    if not confirmou:
+        return ('Nada foi gravado ainda. Prévia:\n' + resumo +
+                '\nSó este item e os totais do mês mudam; receitas, despesas e outros meses ficam como estão. '
+                'Se o usuário confirmar, chame de novo com os mesmos dados e confirmar=true.'), False
+    try:
+        db.session.add(FechamentoAjusteHistorico(
+            ano=ano, mes=mes, item=item['nome'], valor_antes=antigo, valor_depois=novo,
+            pl_antes=pl_antes, pl_depois=pl_depois,
+            motivo=(str(args.get('motivo') or 'Correção do saldo da época').strip()[:300])))
+        item['valor'] = novo
+        if item['tipo'] == 'ativo':
+            f.total_ativos = round((f.total_ativos or 0) + delta, 2)
+        else:
+            f.total_passivos = round((f.total_passivos or 0) + delta, 2)
+        f.detalhes = json.dumps(itens)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui gravar. Nada foi alterado.', True
+    return 'Corrigido e guardado no histórico:\n' + resumo, False
+
 MCP_FUNCOES = {
     'listar_categorias_e_contas': _mcp_listar_base,
     'lancar': _mcp_lancar,
@@ -1957,6 +2085,7 @@ MCP_FUNCOES = {
     'conciliar_mes': _mcp_conciliar_mes,
     'reprocessar_resultado': _mcp_reprocessar,
     'classificar_lancamento': _mcp_classificar,
+    'corrigir_item_fechamento': _mcp_corrigir_item_fechamento,
 }
 
 def _mcp_executar(msg):

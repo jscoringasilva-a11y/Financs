@@ -10,13 +10,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 import app as A
-from app import db, Lancamento, Conta, Fechamento, Parcelamento, ParcelamentoInicio, FechamentoHistorico, LancamentoNatureza
+import json
+from app import db, Lancamento, Conta, Fechamento, Parcelamento, ParcelamentoInicio, FechamentoHistorico, LancamentoNatureza, FechamentoAjusteHistorico
 
 
 @pytest.fixture()
 def ctx():
     with A.app.app_context():
-        for m in (FechamentoHistorico, LancamentoNatureza, ParcelamentoInicio, Parcelamento, Fechamento, Lancamento):
+        for m in (FechamentoAjusteHistorico, FechamentoHistorico, LancamentoNatureza, ParcelamentoInicio, Parcelamento, Fechamento, Lancamento):
             m.query.delete()
         Conta.query.delete()
         db.session.commit()
@@ -174,7 +175,9 @@ def test_resultado_e_variacao_do_patrimonio_aparecem_separados(ctx):
     db.session.commit()
     texto, erro = A._mcp_conciliar_mes({'mes': '2026-11'})
     assert not erro
-    assert 'resultado R$ 1.000,00' in texto and 'outros efeitos +R$ 400,00' in texto
+    assert 'Resultado do mês: +R$ 1.000,00' in texto
+    assert 'fora do resultado): +R$ 400,00' in texto
+    assert 'Diferença ainda não explicada: R$ 0,00' in texto
 
 
 def test_conciliar_nao_altera_nada(ctx):
@@ -220,3 +223,54 @@ def test_telas_principais_abrem(ctx):
     cli = A.app.test_client()
     for rota in ('/', '/relatorios', '/fechamento', '/contas'):
         assert cli.get(rota).status_code == 200, rota
+
+
+def _fech(ano, mes, ativos, passivos, itens, rec=0, desp=0):
+    f = Fechamento(ano=ano, mes=mes, receitas=rec, despesas=desp, total_ativos=ativos, total_passivos=passivos,
+                   detalhes=json.dumps(itens))
+    db.session.add(f)
+    db.session.commit()
+    return f
+
+
+def test_corrigir_item_de_fechamento_so_mexe_naquele_item(ctx):
+    itens = [{'id': 1, 'nome': 'FINANCIAMENTO CAIXA', 'tipo': 'passivo', 'grupo': 'Financiamentos', 'valor': 124959.78},
+             {'id': 2, 'nome': 'APARTAMENTO', 'tipo': 'ativo', 'grupo': 'Imóveis', 'valor': 230000}]
+    f = _fech(2026, 10, 230000, 124959.78, itens, rec=10, desp=5)
+    previa, erro = A._mcp_corrigir_item_fechamento({'mes': '2026-10', 'item': 'financiamento caixa', 'valor': 126321.16})
+    assert not erro and 'Nada foi gravado' in previa
+    assert Fechamento.query.one().total_passivos == 124959.78
+    _, erro = A._mcp_corrigir_item_fechamento({'mes': '2026-10', 'item': 'financiamento caixa', 'valor': 126321.16, 'confirmar': True})
+    assert not erro
+    f = Fechamento.query.one()
+    assert f.total_passivos == 126321.16 and f.total_ativos == 230000
+    assert (f.receitas, f.despesas) == (10, 5)
+    assert round(f.patrimonio_liquido, 2) == round(230000 - 126321.16, 2)
+    h = FechamentoAjusteHistorico.query.one()
+    assert (h.valor_antes, h.valor_depois) == (124959.78, 126321.16)
+    assert [i['valor'] for i in json.loads(f.detalhes) if i['nome'] == 'FINANCIAMENTO CAIXA'] == [126321.16]
+
+
+def test_conciliacao_explica_toda_a_variacao_do_patrimonio(ctx):
+    # outubro fechado; em novembro: salário, aporte, compra parcelada 3x e queda do financiamento
+    itens_out = [{'id': 1, 'nome': 'FINANCIAMENTO CAIXA', 'tipo': 'passivo', 'grupo': 'F', 'valor': 1000}]
+    _fech(2026, 10, 0, 1000, itens_out)
+    lanc(ctx['cc'], 'Salário', 5000, 'receita', date(2026, 11, 5))
+    lanc(ctx['prev'], 'Aporte', 400, 'receita', date(2026, 11, 6))
+    k = lanc(ctx['cart'], 'Compra 3x', 300, 'despesa', date(2026, 11, 7))
+    db.session.add(Parcelamento(lancamento_id=k.id, parcelas=3))
+    db.session.commit()
+    # patrimônio de novembro: +5000 conta +400 prev; dívida cartão 300; financiamento 1000 -> 800
+    itens_nov = [{'id': 1, 'nome': 'FINANCIAMENTO CAIXA', 'tipo': 'passivo', 'grupo': 'F', 'valor': 800}]
+    _fech(2026, 11, 5400, 300 + 800, itens_nov, rec=5000, desp=100)
+    texto, erro = A._mcp_conciliar_mes({'mes': '2026-11'})
+    assert not erro
+    assert 'Diferença ainda não explicada: R$ 0,00' in texto
+    assert 'Itens manuais do patrimônio (financiamento etc.): +R$ 200,00' in texto
+    assert 'FINANCIAMENTO CAIXA: R$ 1.000,00 → R$ 800,00' in texto
+
+
+def test_ferramentas_novas_estao_registradas(ctx):
+    nomes = {t['name'] for t in A.MCP_TOOLS}
+    assert {'conciliar_mes', 'reprocessar_resultado', 'classificar_lancamento', 'corrigir_item_fechamento'} <= nomes
+    assert nomes <= set(A.MCP_FUNCOES)

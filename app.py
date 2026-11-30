@@ -606,13 +606,18 @@ def _valor_conta_patrimonio(conta, ate=None):
 def _fim_mes(d):
     return date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
 
-DIA_FECHAMENTO_CARTAO = 25  # dia em que a fatura do cartão fecha (igual ao extrato do banco)
+DIA_FECHAMENTO_CARTAO = 25  # dia em que a fatura do cartão fecha (igual ao extrato do banco) — padrão
+# Cartões que fecham em outro dia. Chave: nome da conta em minúsculas e sem acento.
+DIA_FECHAMENTO_POR_CARTAO = {'cartao de credito pf': 10}
 
-def _mes_fatura(d):
+def _dia_fechamento(cartao):
+    return DIA_FECHAMENTO_POR_CARTAO.get(_norm(cartao.nome), DIA_FECHAMENTO_CARTAO)
+
+def _mes_fatura(d, dia=DIA_FECHAMENTO_CARTAO):
     """(ano, mês) do fechamento da fatura em que cai uma compra feita em `d`.
     Compra feita a partir do dia de fechamento vai para a fatura do mês seguinte."""
     a, m = d.year, d.month
-    if d.day >= DIA_FECHAMENTO_CARTAO:
+    if d.day >= dia:
         a, m = (a + 1, 1) if m == 12 else (a, m + 1)
     return a, m
 
@@ -631,12 +636,13 @@ def _fatura_cartao(cartao, ate, pagos_ate=None, por_fatura=False):
     - total: compras até `ate` menos os pagamentos até `pagos_ate` (inclui parcelas de meses futuros)
     - já vencido: compras à vista + parcelas cujo mês já chegou (até o mês de `ate`), menos os pagamentos
     - a vencer: parcelas de meses seguintes, que continuam em aberto
-    Com por_fatura=True o corte é pelo fechamento da fatura (dia DIA_FECHAMENTO_CARTAO), como no
+    Com por_fatura=True o corte é pelo fechamento da fatura (dia de fechamento de cada cartão), como no
     extrato do banco: 'já vencido' passa a ser a fatura em aberto e 'a vencer' as próximas faturas."""
     pagos_ate = pagos_ate or ate
     mapa = _mapa_parcelas(cartao)
     compras = vencido = 0
-    lim_a, lim_m = _mes_fatura(ate)
+    dia_fech = _dia_fechamento(cartao)
+    lim_a, lim_m = _mes_fatura(ate, dia_fech)
     for l in cartao.lancamentos:
         if l.tipo != 'despesa' or l.data > ate:
             continue
@@ -646,7 +652,7 @@ def _fatura_cartao(cartao, ate, pagos_ate=None, por_fatura=False):
             vencido += l.valor
         else:
             if por_fatura:
-                a0, m0 = inicio if inicio else _mes_fatura(l.data)
+                a0, m0 = inicio if inicio else _mes_fatura(l.data, dia_fech)
                 k = (lim_a - a0) * 12 + lim_m - m0 + 1
             else:
                 a0, m0 = inicio if inicio else (l.data.year, l.data.month)

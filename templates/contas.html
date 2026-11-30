@@ -35,8 +35,8 @@
         </div>
         {% if fatura > 0 %}
         <div class="text-sm text-muted" style="margin-top:4px">
-          Já vencido: R$ {{ r.exigivel|brl_num }}<br>
-          Parcelas a vencer: R$ {{ r.a_vencer|brl_num }}
+          Fatura em aberto: R$ {{ r.exigivel|brl_num }}<br>
+          Próximas faturas: R$ {{ r.a_vencer|brl_num }}
         </div>
         {% endif %}
         {% else %}
@@ -59,7 +59,7 @@
       {% if eh_cartao %}
       <div style="margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end">
         <button class="btn btn-ghost btn-sm" onclick='abrirParcelada({{ r.conta.id }}, {{ r.conta.nome|tojson }})'>Compra parcelada</button>
-        <button class="btn {{ 'btn-green' if r.exigivel > 0 else 'btn-ghost' }} btn-sm" onclick="pagarFatura({{ r.conta.id }}, {{ '%.2f'|format(r.exigivel) }})">Pagar o vencido</button>
+        <button class="btn {{ 'btn-green' if r.exigivel > 0 else 'btn-ghost' }} btn-sm" onclick="pagarFatura({{ r.conta.id }}, {{ '%.2f'|format(r.exigivel) }})">Pagar a fatura</button>
       </div>
       {% endif %}
     </div>
@@ -270,7 +270,7 @@ function abrirEditarConta(id, nome, icone) {
 // Pagar fatura: abre a transferência já com o cartão como destino e o valor da fatura
 function pagarFatura(cartaoId, valor) {
     if (!(valor > 0)) {
-        showToast('Não há valor vencido para pagar neste cartão.', 'error');
+        showToast('Não há fatura em aberto para pagar neste cartão.', 'error');
         return;
     }
     const destino = document.getElementById('transfDestino');

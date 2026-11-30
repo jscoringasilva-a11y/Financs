@@ -478,8 +478,8 @@ def contas():
         saldo = round(rec - desp, 2) + 0.0
         exigivel = a_vencer = 0
         if c.tipo == 'cartao':
-            # já vencido até o fim do mês atual; o resto são parcelas a vencer
-            _, exigivel, _ = _fatura_cartao(c, _fim_mes(_hoje_brasil()), pagos_ate=date.max)
+            # fatura em aberto (fechamento dia 25, como no banco); o resto são as próximas faturas
+            _, exigivel, _ = _fatura_cartao(c, _hoje_brasil(), pagos_ate=date.max, por_fatura=True)
             exigivel = min(exigivel, max(0 - saldo, 0))
             a_vencer = max(round((0 - saldo) - exigivel, 2) + 0.0, 0.0)
         resumos.append({'conta': c, 'saldo': saldo, 'receitas': rec, 'despesas': desp,
@@ -606,6 +606,16 @@ def _valor_conta_patrimonio(conta, ate=None):
 def _fim_mes(d):
     return date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
 
+DIA_FECHAMENTO_CARTAO = 25  # dia em que a fatura do cartão fecha (igual ao extrato do banco)
+
+def _mes_fatura(d):
+    """(ano, mês) do fechamento da fatura em que cai uma compra feita em `d`.
+    Compra feita a partir do dia de fechamento vai para a fatura do mês seguinte."""
+    a, m = d.year, d.month
+    if d.day >= DIA_FECHAMENTO_CARTAO:
+        a, m = (a + 1, 1) if m == 12 else (a, m + 1)
+    return a, m
+
 def _mapa_parcelas(cartao):
     """{id do lançamento: nº de parcelas} das compras parceladas deste cartão."""
     ids = [l.id for l in cartao.lancamentos if l.tipo == 'despesa']
@@ -616,14 +626,17 @@ def _mapa_parcelas(cartao):
     return {p.lancamento_id: (p.parcelas, inicios.get(p.lancamento_id))
             for p in Parcelamento.query.filter(Parcelamento.lancamento_id.in_(ids)).all()}
 
-def _fatura_cartao(cartao, ate, pagos_ate=None):
+def _fatura_cartao(cartao, ate, pagos_ate=None, por_fatura=False):
     """Devolve (total em aberto, já vencido, a vencer) do cartão.
     - total: compras até `ate` menos os pagamentos até `pagos_ate` (inclui parcelas de meses futuros)
     - já vencido: compras à vista + parcelas cujo mês já chegou (até o mês de `ate`), menos os pagamentos
-    - a vencer: parcelas de meses seguintes, que continuam em aberto"""
+    - a vencer: parcelas de meses seguintes, que continuam em aberto
+    Com por_fatura=True o corte é pelo fechamento da fatura (dia DIA_FECHAMENTO_CARTAO), como no
+    extrato do banco: 'já vencido' passa a ser a fatura em aberto e 'a vencer' as próximas faturas."""
     pagos_ate = pagos_ate or ate
     mapa = _mapa_parcelas(cartao)
     compras = vencido = 0
+    lim_a, lim_m = _mes_fatura(ate)
     for l in cartao.lancamentos:
         if l.tipo != 'despesa' or l.data > ate:
             continue
@@ -632,8 +645,12 @@ def _fatura_cartao(cartao, ate, pagos_ate=None):
         if n <= 1:
             vencido += l.valor
         else:
-            a0, m0 = inicio if inicio else (l.data.year, l.data.month)
-            k = (ate.year - a0) * 12 + ate.month - m0 + 1
+            if por_fatura:
+                a0, m0 = inicio if inicio else _mes_fatura(l.data)
+                k = (lim_a - a0) * 12 + lim_m - m0 + 1
+            else:
+                a0, m0 = inicio if inicio else (l.data.year, l.data.month)
+                k = (ate.year - a0) * 12 + ate.month - m0 + 1
             k = max(0, min(n, k))   # 0 = nenhuma parcela venceu ainda
             vencido += l.valor if k >= n else round(l.valor / n, 2) * k
     pagos = sum(l.valor for l in cartao.lancamentos if l.tipo == 'receita' and l.data <= pagos_ate)
@@ -643,8 +660,9 @@ def _fatura_cartao(cartao, ate, pagos_ate=None):
 
 def _a_vencer(cartao, divida, ate=None):
     """Parte da dívida do cartão que ainda não venceu (parcelas de meses futuros)."""
-    ref = ate or _fim_mes(_hoje_brasil())
-    _, vencido, _ = _fatura_cartao(cartao, ref, pagos_ate=ate or date.max)
+    # Visão de hoje: corte pela fatura (fechamento). Datas passadas (fechamento do mês) seguem pelo mês.
+    ref = ate or _hoje_brasil()
+    _, vencido, _ = _fatura_cartao(cartao, ref, pagos_ate=ate or date.max, por_fatura=ate is None)
     return max(round(divida - vencido, 2) + 0.0, 0.0)
 
 def _itens_patrimonio(ate=None):
@@ -1294,10 +1312,10 @@ def _mcp_contas(args):
         if c.tipo == 'cartao':
             fatura = round(0 - saldo, 2) + 0.0
             faturas += fatura
-            _, vencido, _ = _fatura_cartao(c, _fim_mes(_hoje_brasil()), pagos_ate=date.max)
+            _, vencido, _ = _fatura_cartao(c, _hoje_brasil(), pagos_ate=date.max, por_fatura=True)
             vencido = min(vencido, max(fatura, 0))
             a_vencer = max(round(fatura - vencido, 2) + 0.0, 0.0)
-            linhas.append(f'{c.nome} (cartão de crédito): dívida em aberto {_rs(fatura)}, sendo já vencido {_rs(vencido)} e parcelas a vencer {_rs(a_vencer)} (compras {_rs(desp)} | pagamentos {_rs(rec)})')
+            linhas.append(f'{c.nome} (cartão de crédito): dívida em aberto {_rs(fatura)}, sendo fatura em aberto {_rs(vencido)} e próximas faturas {_rs(a_vencer)} (compras {_rs(desp)} | pagamentos {_rs(rec)})')
         else:
             total += saldo
             linhas.append(f'{c.nome}: saldo {_rs(saldo)} (entradas {_rs(rec)} | saídas {_rs(desp)})')

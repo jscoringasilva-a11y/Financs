@@ -1128,6 +1128,35 @@ MCP_TOOLS = [
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': True},
     },
+    {
+        'name': 'transferir',
+        'description': 'Transfere dinheiro entre duas contas, sem ser receita nem despesa. Para pagar a fatura de um cartão: origem = conta de onde saiu o dinheiro, destino = o cartão. Confirme com o usuário origem, destino, valor e data antes de chamar.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'origem': {'type': 'string', 'description': 'Nome da conta de onde o dinheiro sai (não pode ser cartão de crédito).'},
+                'destino': {'type': 'string', 'description': 'Nome da conta que recebe (pode ser o cartão, para pagar a fatura).'},
+                'valor': {'type': 'number', 'description': 'Valor em reais, positivo. Ex.: 2170.90'},
+                'data': {'type': 'string', 'description': 'AAAA-MM-DD. Se omitida, usa a data de hoje (Brasília).'},
+                'observacao': {'type': 'string', 'description': 'Anotação opcional.'},
+            },
+            'required': ['origem', 'destino', 'valor'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False},
+    },
+    {
+        'name': 'fechar_mes',
+        'description': 'Fecha um mês: grava a foto de receitas, despesas, saldo das contas, ativos e passivos. Funciona em 2 passos: chame primeiro SEM confirmar para ver a prévia, mostre ao usuário e só chame de novo com confirmar=true depois que ele disser que pode fechar. Se o mês já estava fechado, o fechamento é refeito com os números de agora. Não paga fatura de cartão (use transferir para isso).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'mes': {'type': 'string', 'description': 'Mês a fechar, no formato AAAA-MM. Ex.: 2026-11'},
+                'confirmar': {'type': 'boolean', 'description': 'true só depois de o usuário confirmar. Sem isso, apenas mostra a prévia.'},
+            },
+            'required': ['mes'],
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': True},
+    },
 ]
 
 def _mcp_listar_base(args):
@@ -1521,6 +1550,96 @@ def _mcp_excluir(args):
     linhas.append('Use consultar_contas para conferir os saldos.')
     return '\n'.join(linhas), False
 
+def _mcp_transferir(args):
+    if not args.get('origem') or not args.get('destino'):
+        return 'Informe a conta de origem e a de destino.', True
+    todas = Conta.query.order_by(Conta.id).all()
+    origem = _achar_por_nome(todas, args['origem'])
+    destino = _achar_por_nome(todas, args['destino'])
+    if origem is None or destino is None:
+        nomes = ', '.join(c.nome for c in todas)
+        return f'Conta de origem ou de destino não encontrada. Opções: {nomes}.', True
+    if origem.id == destino.id:
+        return 'A origem e o destino precisam ser contas diferentes.', True
+    if origem.tipo == 'cartao':
+        return 'O cartão de crédito não pode ser a origem. Para pagar a fatura, use o cartão como destino.', True
+    try:
+        valor = round(_parse_valor(args.get('valor')), 2)
+    except (ValueError, TypeError):
+        return 'Valor inválido.', True
+    if valor <= 0 or valor > 100000000:
+        return 'O valor precisa ser maior que zero (sempre positivo).', True
+    if args.get('data'):
+        try:
+            data_t = datetime.strptime(str(args['data']).strip(), '%Y-%m-%d').date()
+        except ValueError:
+            return 'Data inválida. Use o formato AAAA-MM-DD.', True
+    else:
+        data_t = _hoje_brasil()
+    obs = str(args.get('observacao') or '')[:500]
+    try:
+        db.session.add_all([
+            Lancamento(descricao=f'Transferência → {destino.nome}', valor=valor, tipo='despesa',
+                       data=data_t, conta_id=origem.id, observacao=obs),
+            Lancamento(descricao=f'Transferência ← {origem.nome}', valor=valor, tipo='receita',
+                       data=data_t, conta_id=destino.id, observacao=obs),
+        ])
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui salvar a transferência. Nada foi alterado.', True
+    return (f"Transferência registrada: R$ {brl_num(valor)} de {origem.nome} para {destino.nome} "
+            f"({data_t.strftime('%d/%m/%Y')}). Use consultar_contas para conferir os saldos."), False
+
+def _mcp_fechar_mes(args):
+    try:
+        alvo = _parse_mes(str(args.get('mes') or ''))
+    except ValueError:
+        alvo = None
+    if not alvo:
+        return 'Informe o mês no formato AAAA-MM (ex.: 2026-11).', True
+    ano, mes = alvo
+    hoje = _hoje_brasil()
+    if (ano, mes) > (hoje.year, hoje.month):
+        return 'Não dá para fechar um mês que ainda não começou.', True
+    dados = _calcular_fechamento(ano, mes)
+    f = Fechamento.query.filter_by(ano=ano, mes=mes).first()
+    resultado = dados['receitas'] - dados['despesas']
+    patrimonio = dados['total_ativos'] - dados['total_passivos']
+    resumo = (f"{mes:02d}/{ano}: receitas {_rs(dados['receitas'])} | despesas {_rs(dados['despesas'])} | "
+              f"resultado {_rs(resultado)} | ativos {_rs(dados['total_ativos'])} | "
+              f"passivos {_rs(dados['total_passivos'])} | patrimônio líquido {_rs(patrimonio)}")
+    avisos = []
+    if f is not None:
+        avisos.append('Este mês já estava fechado' + (' (informado manualmente)' if f.manual else '') +
+                      ': o fechamento será refeito com os números de agora.')
+    if date(ano, mes, calendar.monthrange(ano, mes)[1]) > hoje:
+        avisos.append('O mês ainda não acabou: o fechamento vai guardar os números até hoje.')
+
+    confirmou = str(args.get('confirmar')).strip().lower() in ('true', '1', 'sim')
+    if not confirmou:
+        linhas = ['Nada foi gravado ainda. Prévia do fechamento:', resumo] + avisos
+        linhas.append('Se o usuário confirmar, chame fechar_mes de novo com o mesmo mes e confirmar=true.')
+        return '\n'.join(linhas), False
+
+    try:
+        if f is None:
+            f = Fechamento(ano=ano, mes=mes)
+            db.session.add(f)
+        f.receitas = dados['receitas']
+        f.despesas = dados['despesas']
+        f.saldo_contas = dados['saldo_contas']
+        f.total_ativos = dados['total_ativos']
+        f.total_passivos = dados['total_passivos']
+        f.detalhes = dados['detalhes']
+        f.manual = False
+        f.fechado_em = datetime.utcnow()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return 'Não consegui gravar o fechamento. Nada foi alterado.', True
+    return '\n'.join(['Mês fechado:', resumo] + avisos), False
+
 MCP_FUNCOES = {
     'listar_categorias_e_contas': _mcp_listar_base,
     'lancar': _mcp_lancar,
@@ -1533,6 +1652,8 @@ MCP_FUNCOES = {
     'resumo_ano': _mcp_resumo_ano,
     'buscar_lancamentos': _mcp_buscar,
     'excluir_lancamento': _mcp_excluir,
+    'transferir': _mcp_transferir,
+    'fechar_mes': _mcp_fechar_mes,
 }
 
 def _mcp_executar(msg):
